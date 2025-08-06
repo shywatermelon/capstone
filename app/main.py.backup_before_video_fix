@@ -1,0 +1,559 @@
+from flask import Flask, render_template, request, jsonify, send_file
+import os
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torchvision import transforms, models
+from PIL import Image
+import joblib
+import base64
+import io
+import json
+from datetime import datetime
+import logging
+from werkzeug.utils import secure_filename
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__, static_folder='static', static_url_path='/static')
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+
+# Set video save directory
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+VIDEO_SAVE_DIR = os.path.join(STATIC_DIR, 'results')
+os.makedirs(VIDEO_SAVE_DIR, exist_ok=True)
+
+# Set model paths
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Dynamic YOLO model selection - prioritize latest custom balanced model
+def get_best_yolo_model_path():
+    """动态选择最佳的YOLO模型"""
+    import glob
+    
+    # 优先级：自定义平衡数据集 > Focal-YOLO > thermal_subset > 备用模型
+    # 1. 查找自定义平衡数据集模型（最高优先级）
+    thermal_balanced_pattern = os.path.join(BASE_DIR, 'model_outputs/thermal_balanced_custom_*/weights/best.pt')
+    thermal_balanced_models = glob.glob(thermal_balanced_pattern)
+    
+    # 2. 查找Focal-YOLO模型
+    focal_yolo_pattern = os.path.join(BASE_DIR, 'model_outputs/focal_yolo_thermal_*/focal_yolo_thermal/weights/best.pt')
+    focal_yolo_models = glob.glob(focal_yolo_pattern)
+    
+    # 3. 其他候选模型路径
+    thermal_subset_path = os.path.join(BASE_DIR, 'model_outputs/thermal_weapon_subset/weights/best.pt')
+    fallback_model_path = os.path.join(BASE_DIR, 'model_outputs/thermal_weapon_v72/weights/best.pt')
+    
+    if thermal_balanced_models:
+        # 选择最新的自定义平衡数据集模型
+        selected_model = sorted(thermal_balanced_models)[-1]
+        model_info = "YOLOv8s (自定义平衡数据集) ⭐"
+        logger.info(f"🎉 Web应用加载自定义平衡数据集模型: {selected_model}")
+        logger.info("   ⚖️ 特点: 专门平衡的热成像武器检测数据集")
+        return selected_model, model_info
+    elif focal_yolo_models:
+        # 选择最新的Focal-YOLO模型
+        selected_model = sorted(focal_yolo_models)[-1]
+        model_info = "Focal-YOLO (RetinaNet增强版)"
+        logger.info(f"✅ Web应用加载Focal-YOLO模型: {selected_model}")
+        return selected_model, model_info
+    elif os.path.exists(thermal_subset_path):
+        model_info = "YOLOv8s (thermal_weapon_subset)"
+        logger.info(f"✅ Web应用加载thermal_subset模型: {thermal_subset_path}")
+        return thermal_subset_path, model_info
+    elif os.path.exists(fallback_model_path):
+        model_info = "YOLOv8s (备用模型)"
+        logger.info(f"⚠️ Web应用使用备用模型: {fallback_model_path}")
+        return fallback_model_path, model_info
+    else:
+        logger.error("❌ 未找到任何可用的YOLO模型!")
+        return None, "无可用模型"
+
+# 动态获取最佳YOLO模型路径
+YOLO_MODEL_PATH, YOLO_MODEL_INFO = get_best_yolo_model_path()
+RF_MODEL_PATH = os.path.join(BASE_DIR, 'rf_model.joblib')
+MOBILENET_MODEL_PATH = os.path.join(BASE_DIR, 'mobilenetv3_best.pth')
+
+# Global variables for models
+rf_model = None
+yolo_model = None
+mobilenet_model = None
+current_yolo_model_info = YOLO_MODEL_INFO
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+# Class names
+RF_CLASSES = ['knife', 'handgun', 'grenade', 'mobile']
+YOLO_CLASSES = ['knife', 'handgun', 'grenade', 'mobile']
+MOBILENET_CLASSES = ['knife', 'handgun', 'grenade', 'mobile']
+
+# Data preprocessing
+rf_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+])
+
+mobilenet_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv'}
+
+def allowed_video_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_VIDEO_EXTENSIONS
+
+def load_models():
+    """Load all models"""
+    global yolo_model
+    
+    try:
+        # Load YOLO model
+        logger.info("Loading YOLO model...")
+        logger.info(f"YOLO model path: {YOLO_MODEL_PATH}")
+        if not os.path.exists(YOLO_MODEL_PATH):
+            logger.error(f"YOLO model file not found: {YOLO_MODEL_PATH}")
+            return False
+            
+        # Load YOLOv8 model
+        from ultralytics import YOLO
+        yolo_model = YOLO(YOLO_MODEL_PATH)
+        logger.info("Successfully loaded YOLOv8 model")
+        
+        logger.info("YOLO model loading completed!")
+        return True
+        
+    except Exception as e:
+        logger.error(f"Model loading failed: {str(e)}")
+        return False
+
+def extract_features_for_rf(image):
+    """Extract features for Random Forest"""
+    # Use ResNet18 to extract features
+    resnet = models.resnet18(pretrained=True)
+    resnet.fc = torch.nn.Identity()  # type: ignore
+    resnet = resnet.to(device)
+    resnet.eval()
+    
+    with torch.no_grad():
+        features = resnet(image.unsqueeze(0).to(device))
+        return features.cpu().numpy()
+
+def predict_rf(image):
+    """Random Forest prediction"""
+    if rf_model is None:
+        return {"error": "Random Forest model not loaded"}
+    
+    try:
+        # Extract features
+        features = extract_features_for_rf(image)
+        
+        # Prediction
+        prediction = rf_model.predict(features)[0]
+        probabilities = rf_model.predict_proba(features)[0]
+        
+        return {
+            "class": RF_CLASSES[prediction],
+            "confidence": float(max(probabilities)),
+            "probabilities": {RF_CLASSES[i]: float(prob) for i, prob in enumerate(probabilities)}
+        }
+    except Exception as e:
+        return {"error": f"Random Forest prediction failed: {str(e)}"}
+
+def predict_yolo(image):
+    """YOLO object detection"""
+    if yolo_model is None:
+        return {"error": "YOLO model not loaded"}
+    try:
+        # Inference
+        results = yolo_model(image)
+        
+        # Process YOLOv8 results
+        boxes = results[0].boxes
+        detections = []
+        for box in boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())  # Convert to integers
+            conf = float(box.conf[0].item())  # Convert to Python float
+            cls = int(box.cls[0].item())
+            detections.append({
+                "bbox": [x1, y1, x2, y2],  # Use integer coordinates
+                "confidence": conf,
+                "class": YOLO_CLASSES[cls] if cls < len(YOLO_CLASSES) else str(cls)
+            })
+                
+        return {
+            "detections": detections,
+            "count": len(detections)
+        }
+    except Exception as e:
+        logger.error(f"YOLO prediction failed: {str(e)}")
+        return {"error": f"YOLO prediction failed: {str(e)}"}
+
+def predict_mobilenet(image):
+    """MobileNetV3 classification prediction"""
+    if mobilenet_model is None:
+        return {"error": "MobileNetV3 model not loaded"}
+    
+    try:
+        # Preprocess image
+        image_tensor = mobilenet_transform(image).unsqueeze(0).to(device)
+        
+        with torch.no_grad():
+            outputs = mobilenet_model(image_tensor)
+            probabilities = F.softmax(outputs, dim=1)
+            prediction = torch.argmax(probabilities, dim=1).item()
+            confidence = probabilities[0][prediction].item()
+        
+        return {
+            "class": MOBILENET_CLASSES[prediction],
+            "confidence": float(confidence),
+            "probabilities": {MOBILENET_CLASSES[i]: float(prob) for i, prob in enumerate(probabilities[0])}
+        }
+    except Exception as e:
+        return {"error": f"MobileNetV3 prediction failed: {str(e)}"}
+
+def apply_thermal_filter(image):
+    """Apply thermal imaging filter to PIL Image or ndarray, return BGR ndarray"""
+    try:
+        # Convert input image to BGR format numpy array
+        if isinstance(image, Image.Image):
+            image = np.array(image.convert('RGB'))[..., ::-1]  # PIL to BGR
+        elif isinstance(image, torch.Tensor):
+            image = image.permute(1, 2, 0).cpu().numpy()
+            image = (image * 255).astype(np.uint8)
+        elif isinstance(image, np.ndarray):
+            if image.dtype != np.uint8:
+                # Use faster normalization method
+                image = ((image - image.min()) * (255.0 / (image.max() - image.min()))).astype(np.uint8)
+            if len(image.shape) == 2:  # Grayscale image
+                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            elif image.shape[2] == 3 and image.dtype == np.uint8:
+                if image.shape[2] == 3:  # Ensure BGR format
+                    image = cv2.cvtColor(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), cv2.COLOR_RGB2BGR)
+        
+        # Apply thermal imaging effect and enhance contrast
+        color_img = cv2.applyColorMap(image, cv2.COLORMAP_INFERNO)
+        color_img = cv2.convertScaleAbs(color_img, alpha=1.2, beta=10)
+        
+        return color_img
+    except Exception as e:
+        logger.error(f"Failed to apply thermal filter: {str(e)}")
+        # If processing fails, return a black thermal effect frame
+        black_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        return cv2.applyColorMap(black_frame, cv2.COLORMAP_INFERNO)
+
+def process_image(image_data, model_name):
+    """Process image and perform selected model prediction, automatic thermal imaging filter"""
+    try:
+        # Decode base64 image
+        image_data = image_data.split(',')[1] if ',' in image_data else image_data
+        image_bytes = base64.b64decode(image_data)
+        
+        # Use OpenCV to read image data directly
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if image is None:
+            raise ValueError("Image decoding failed")
+            
+        # Apply thermal imaging filter
+        thermal_bgr = apply_thermal_filter(image)
+        
+        # Convert to PIL format for model processing
+        thermal_pil = Image.fromarray(cv2.cvtColor(thermal_bgr, cv2.COLOR_BGR2RGB))
+        image_tensor = rf_transform(thermal_pil)
+        
+        results = {}
+        
+        # Perform model prediction
+        if model_name == 'yolo':
+            results['yolo_result'] = predict_yolo(thermal_bgr)
+        elif model_name == 'mobilenet':
+            results['mobilenet_result'] = predict_mobilenet(thermal_pil)
+        elif model_name == 'rf':
+            results['rf_result'] = predict_rf(image_tensor)
+            
+        # Use more efficient JPEG encoding
+        encode_params = [cv2.IMWRITE_JPEG_QUALITY, 90]
+        _, buffer = cv2.imencode('.jpg', thermal_bgr, encode_params)
+        thermal_base64 = base64.b64encode(buffer).decode('utf-8')
+        results['thermal_image'] = 'data:image/jpeg;base64,' + thermal_base64
+        results['timestamp'] = datetime.now().isoformat()
+        
+        return results
+    except Exception as e:
+        logger.error(f"Image processing failed: {str(e)}")
+        # If processing fails, return a black thermal effect frame
+        black_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        thermal_frame = cv2.applyColorMap(black_frame, cv2.COLORMAP_INFERNO)
+        _, buffer = cv2.imencode('.jpg', thermal_frame)
+        thermal_base64 = base64.b64encode(buffer).decode('utf-8')
+        return {
+            "error": f"Image processing failed: {str(e)}",
+            "thermal_image": 'data:image/jpeg;base64,' + thermal_base64
+        }
+
+@app.route('/')
+def index():
+    """Home page"""
+    return render_template('index.html')
+
+@app.route('/detect', methods=['POST'])
+def detect():
+    """Detection interface"""
+    try:
+        data = request.get_json()
+        image_data = data.get('image')
+        model_name = data.get('model', 'yolo')
+        if not image_data:
+            return jsonify({"error": "No image data provided"})
+        # Process image
+        results = process_image(image_data, model_name)
+        return jsonify(results)
+    except Exception as e:
+        return jsonify({"error": f"Detection failed: {str(e)}"})
+
+@app.route('/health')
+def health():
+    """Health check"""
+    models_status = {
+        "rf_model": rf_model is not None,
+        "yolo_model": yolo_model is not None,
+        "mobilenet_model": mobilenet_model is not None
+    }
+    
+    return jsonify({
+        "status": "healthy",
+        "models": models_status,
+        "yolo_model_info": current_yolo_model_info,
+        "yolo_model_path": YOLO_MODEL_PATH if YOLO_MODEL_PATH else "未找到模型",
+        "device": str(device)
+    })
+
+@app.route('/detect_video', methods=['POST'])
+def detect_video():
+    """Video detection interface, returns mp4 video download link with boxes"""
+    try:
+        if 'video' not in request.files:
+            return jsonify({'error': 'No video file detected'}), 400
+        
+        file = request.files['video']
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+            
+        if not allowed_video_file(file.filename):
+            return jsonify({'error': 'Unsupported video format'}), 400
+            
+        # Generate safe filename
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_filename = secure_filename(file.filename)
+        input_path = os.path.join(VIDEO_SAVE_DIR, f'input_{timestamp}_{safe_filename}')
+        output_path = os.path.join(VIDEO_SAVE_DIR, f'result_{timestamp}_{safe_filename}')
+        
+        # Save uploaded video
+        file.save(input_path)
+        logger.info(f"Video saved to: {input_path}")
+        
+        # Open video file
+        cap = cv2.VideoCapture(input_path)
+        if not cap.isOpened():
+            logger.error("Could not open video file")
+            return jsonify({'error': 'Could not open video file'}), 500
+            
+        # Get video info
+        fps = int(cap.get(cv2.CAP_PROP_FPS))
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        
+        logger.info(f"Video info: {width}x{height} @ {fps}fps, Total frames: {total_frames}")
+        
+        # 创建视频写入器
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*'avc1')  # H.264 编码
+            out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            if not out.isOpened():
+                raise Exception("VideoWriter failed to initialize")
+        except Exception as e:
+            logger.warning(f"H.264编码器失败，尝试其他编码器: {str(e)}")
+            try:
+                fourcc = cv2.VideoWriter_fourcc(*'XVID')  # XVID 编码
+                out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+                if not out.isOpened():
+                    raise Exception("VideoWriter failed to initialize")
+            except Exception as e2:
+                logger.error(f"视频写入器初始化失败: {str(e2)}")
+                return jsonify({'error': '视频处理失败'}), 500
+        
+        # Process video frames
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+                
+            # Apply thermal filter
+            thermal_bgr = apply_thermal_filter(frame)
+            
+            # YOLO detection
+            try:
+                yolo_result = predict_yolo(thermal_bgr)
+                if 'detections' in yolo_result:
+                    for det in yolo_result['detections']:
+                        x1, y1, x2, y2 = map(int, det['bbox'])
+                        label = det['class']
+                        conf = det['confidence']
+                        
+                        # Select color based on object type
+                        threat_classes = ['knife', 'handgun', 'grenade']
+                        is_threat = label in threat_classes
+                        
+                        if is_threat:
+                            # Threat objects in red
+                            box_color = (0, 0, 255)  # BGR format, red
+                            text_bg_color = (0, 0, 255)
+                        else:
+                            # Non-threat objects in green
+                            box_color = (0, 255, 0)  # BGR format, green
+                            text_bg_color = (0, 255, 0)
+                        
+                        # Draw detection box (thicker line)
+                        cv2.rectangle(thermal_bgr, (x1, y1), (x2, y2), box_color, 3)
+                        
+                        # Prepare label text
+                        label_text = f'{label} {conf:.2f}'
+                        
+                        # Calculate text size
+                        font = cv2.FONT_HERSHEY_SIMPLEX
+                        font_scale = 0.8
+                        thickness = 2
+                        (text_width, text_height), baseline = cv2.getTextSize(label_text, font, font_scale, thickness)
+                        
+                        # Draw text background (semi-transparent effect)
+                        overlay = thermal_bgr.copy()
+                        cv2.rectangle(overlay, (x1, y1 - text_height - 10), 
+                                    (x1 + text_width + 10, y1), text_bg_color, -1)
+                        cv2.addWeighted(overlay, 0.8, thermal_bgr, 0.2, 0, thermal_bgr)
+                        
+                        # Draw text (white)
+                        cv2.putText(thermal_bgr, label_text, (x1 + 5, y1 - 5), 
+                                  font, font_scale, (255, 255, 255), thickness)
+                        
+                        # If it's a threat object, add an additional warning indicator
+                        if is_threat:
+                            # Draw warning triangle in the top-left corner of the detection box
+                            warning_size = 20
+                            triangle_pts = np.array([
+                                [x1, y1],
+                                [x1 + warning_size, y1],
+                                [x1 + warning_size//2, y1 + warning_size]
+                            ], np.int32)
+                            cv2.fillPoly(thermal_bgr, [triangle_pts], (0, 165, 255))  # Orange warning
+                            cv2.putText(thermal_bgr, '!', (x1 + warning_size//2 - 3, y1 + warning_size - 3), 
+                                      cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                        
+            except Exception as e:
+                logger.error(f"Error processing frame {frame_idx}: {str(e)}")
+                
+            # Write frame
+            out.write(thermal_bgr)
+            frame_idx += 1
+            
+            # Log progress every 10 frames
+            if frame_idx % 10 == 0:
+                logger.info(f'Video detection progress: {frame_idx}/{total_frames}')
+        
+        # Release resources
+        cap.release()
+        out.release()
+        
+        # Check if output file exists
+        if not os.path.exists(output_path):
+            logger.error("Output file does not exist")
+            return jsonify({'error': 'Video processing failed, output file does not exist'}), 500
+            
+        # Get file size
+        file_size = os.path.getsize(output_path)
+        if file_size == 0:
+            logger.error("Output file size is 0")
+            return jsonify({'error': 'Video processing failed, output file is empty'}), 500
+            
+        # 返回视频URL
+        video_url = f'/static/results/{os.path.basename(output_path)}'
+        logger.info(f"视频处理完成，URL: {video_url}")
+        
+        return jsonify({
+            'video_url': video_url,
+            'total_frames': total_frames,
+            'processed_frames': frame_idx,
+            'fps': fps,
+            'width': width,
+            'height': height
+        })
+        
+    except Exception as e:
+        logger.error(f"Video processing failed: {str(e)}")
+        return jsonify({'error': f'Video processing failed: {str(e)}'}), 500
+
+@app.route('/thermal_filter', methods=['POST'])
+def thermal_filter():
+    """Receives base64 image, returns OpenCV COLORMAP_INFERNO pseudo-color base64 image"""
+    try:
+        data = request.get_json()
+        image_data = data.get('image')
+        if not image_data:
+            return jsonify({'error': 'No image data provided'}), 400
+            
+        # Decode base64 image
+        image_data = image_data.split(',')[1] if ',' in image_data else image_data
+        image_bytes = base64.b64decode(image_data)
+        
+        # Directly use OpenCV to read image data
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if image is None:
+            return jsonify({'error': 'Image decoding failed'}), 400
+            
+        # Apply thermal imaging filter
+        thermal_bgr = apply_thermal_filter(image)
+        
+        # Use more efficient JPEG encoding
+        encode_params = [cv2.IMWRITE_JPEG_QUALITY, 90]  # 90% quality, balance size and quality
+        _, buffer = cv2.imencode('.jpg', thermal_bgr, encode_params)
+        thermal_base64 = base64.b64encode(buffer).decode('utf-8')
+        
+        return jsonify({'thermal_image': 'data:image/jpeg;base64,' + thermal_base64})
+    except Exception as e:
+        return jsonify({'error': f'Thermal imaging filter processing failed: {str(e)}'}), 500
+
+@app.route('/static/results/<filename>')
+def serve_video(filename):
+    """专用视频文件服务路由"""
+    try:
+        file_path = os.path.join(VIDEO_SAVE_DIR, filename)
+        
+        # 检查文件是否存在
+        if not os.path.exists(file_path):
+            logger.error(f"视频文件不存在: {file_path}")
+            return "File not found", 404
+            
+        # 返回视频文件，支持范围请求
+        return send_file(
+            file_path,
+            as_attachment=False,
+            mimetype='video/mp4'
+        )
+    except Exception as e:
+        logger.error(f"视频文件服务失败: {str(e)}")
+        return "Server error", 500
+
+# Load models on application startup
+if not load_models():
+    logger.error("Model loading failed, application may not function correctly!")
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0', port=5000)
